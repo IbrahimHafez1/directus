@@ -2,6 +2,7 @@ import { ForbiddenError, InvalidPayloadError } from '@directus/errors';
 import { systemCollectionRows } from '@directus/system-data';
 import type { AbstractServiceOptions, Accountability, PrimaryKey, SchemaOverview } from '@directus/types';
 import type { Knex } from 'knex';
+import { chunk } from 'lodash-es';
 import { clearSystemCache, getCache } from '../cache.js';
 import getDatabase from '../database/index.js';
 import emitter from '../emitter.js';
@@ -9,6 +10,38 @@ import { getEntitlementManager } from '../license/index.js';
 import { fetchAllowedFields } from '../permissions/modules/fetch-allowed-fields/fetch-allowed-fields.js';
 import { validateAccess } from '../permissions/modules/validate-access/validate-access.js';
 import { shouldClearCache } from '../utils/should-clear-cache.js';
+import { transaction } from '../utils/transaction.js';
+
+const SORT_BATCH_SIZE = 200;
+
+async function batchUpdateSortValues(
+	knex: Knex,
+	collection: string,
+	primaryKeyField: string,
+	sortField: string,
+	updates: Array<{ pk: PrimaryKey; sortValue: number }>,
+): Promise<void> {
+	if (updates.length === 0) return;
+
+	await transaction(knex, async (trx) => {
+		for (const batch of chunk(updates, SORT_BATCH_SIZE)) {
+			const whenClauses = batch.map(() => 'WHEN ?? = ? THEN ?').join(' ');
+			const bindings: unknown[] = [];
+			const pks: PrimaryKey[] = [];
+
+			for (const { pk, sortValue } of batch) {
+				bindings.push(primaryKeyField, pk, sortValue);
+				pks.push(pk);
+			}
+
+			await trx(collection)
+				.update({
+					[sortField]: trx.raw(`CASE ${whenClauses} ELSE ?? END`, [...bindings, sortField]),
+				})
+				.whereIn(primaryKeyField, pks);
+		}
+	});
+}
 
 export class UtilsService {
 	knex: Knex;
@@ -70,13 +103,12 @@ export class UtilsService {
 
 			let lastSortValue: any = lastSortValueResponse ? Object.values(lastSortValueResponse)[0] : 0;
 
-			for (const row of rowsWithoutSortValue) {
+			const updates = rowsWithoutSortValue.map((row) => {
 				lastSortValue++;
+				return { pk: row[primaryKeyField] as PrimaryKey, sortValue: lastSortValue as number };
+			});
 
-				await this.knex(collection)
-					.update({ [sortField]: lastSortValue })
-					.where({ [primaryKeyField]: row[primaryKeyField] });
-			}
+			await batchUpdateSortValues(this.knex, collection, primaryKeyField, sortField, updates);
 		}
 
 		// Check to see if there's any duplicate values in the sort counts. If that's the case, we'll have to
@@ -91,13 +123,12 @@ export class UtilsService {
 		if (duplicates?.length > 0) {
 			const ids = await this.knex.select(primaryKeyField).from(collection).orderBy(sortField);
 
-			// This might not scale that well, but I don't really know how to accurately set all rows
-			// to a sequential value that works cross-DB vendor otherwise
-			for (let i = 0; i < ids.length; i++) {
-				await this.knex(collection)
-					.update({ [sortField]: i + 1 })
-					.where(ids[i]);
-			}
+			const updates = ids.map((row, index) => ({
+				pk: row[primaryKeyField] as PrimaryKey,
+				sortValue: index + 1,
+			}));
+
+			await batchUpdateSortValues(this.knex, collection, primaryKeyField, sortField, updates);
 		}
 
 		const targetSortValueResponse = await this.knex
