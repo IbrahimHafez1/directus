@@ -32,6 +32,7 @@ export const sendReport = async (report: TelemetryReport | OwnerReport) => {
 		method: 'POST',
 		body: JSON.stringify(report),
 		headers,
+		signal: AbortSignal.timeout(10_000),
 	});
 
 	if (!res.ok) {

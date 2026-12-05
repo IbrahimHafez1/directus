@@ -37,6 +37,7 @@ test('Posts stringified report to configured ingress URL', async () => {
 		headers: {
 			'Content-Type': 'application/json',
 		},
+		signal: expect.any(AbortSignal),
 	});
 });
 
@@ -64,6 +65,7 @@ test('Sets optional authorization header based on configured auth var', async ()
 			Authorization: 'test-auth',
 			'Content-Type': 'application/json',
 		},
+		signal: expect.any(AbortSignal),
 	});
 });
 
@@ -132,4 +134,18 @@ test('Still sends telemetry report when PROJECT_OWNER_ENABLED is false', async (
 
 	expect(vi.mocked(global.fetch)).toHaveBeenCalled();
 	expect(vi.mocked(global.fetch).mock.calls[0]![0].toString()).toEqual('https://example.com/v1/metrics');
+});
+
+test('Passes a 10 second AbortSignal timeout to fetch', async () => {
+	const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+	vi.mocked(useEnv).mockReturnValue(
+		mockEnv({
+			TELEMETRY_URL: 'https://example.com',
+		}),
+	);
+
+	await sendReport({} as unknown as TelemetryReport);
+
+	expect(timeoutSpy).toHaveBeenCalledWith(10_000);
 });
